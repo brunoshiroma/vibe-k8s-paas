@@ -1,0 +1,408 @@
+openapi: 3.1.0
+info:
+  title: Vibe Kubernetes PaaS API
+  version: 0.2.0
+servers:
+  - url: /api/v1
+security:
+  - bearerAuth: []
+paths:
+  /healthz:
+    get:
+      security: []
+      responses:
+        '200': { description: Control plane health }
+  /organizations:
+    get:
+      security: []
+      responses:
+        '200': { description: Placeholder organization list }
+  /projects:
+    get:
+      security: []
+      responses:
+        '200': { description: Placeholder project list }
+  /jobs:
+    get:
+      security: []
+      responses:
+        '200': { description: Placeholder job list }
+  /clusters:
+    get:
+      summary: List clusters visible to the caller
+      responses:
+        '200':
+          description: Cluster list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { $ref: '#/components/schemas/Cluster' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+    post:
+      summary: Register a cluster (global administrator only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name, kubeconfig]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+                kubeconfig: { type: string, description: Self-contained HTTPS kubeconfig, encrypted at rest }
+      responses:
+        '201':
+          description: Registered cluster
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Cluster' }
+        '400': { description: Invalid request or kubeconfig }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Global administrator required }
+        '409': { description: Cluster name already exists }
+  /clusters/{cluster}:
+    parameters:
+      - $ref: '#/components/parameters/ClusterID'
+    delete:
+      summary: Unregister a cluster without deleting Kubernetes resources (global administrator only)
+      responses:
+        '204': { description: Unregistered }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Global administrator required }
+        '404': { description: Cluster not found }
+  /users:
+    post:
+      summary: Create a user and return a bearer token once (global administrator only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string, minLength: 1, maxLength: 128 }
+      responses:
+        '201':
+          description: User and one-time token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [id, name, token]
+                properties:
+                  id: { type: string }
+                  name: { type: string }
+                  token: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Global administrator required }
+        '409': { description: User name already exists }
+  /clusters/{cluster}/kubeconfig:
+    parameters:
+      - $ref: '#/components/parameters/ClusterID'
+    put:
+      summary: Replace cluster credentials without changing permissions (global administrator only)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [kubeconfig]
+              properties:
+                kubeconfig: { type: string, description: Self-contained HTTPS kubeconfig, encrypted at rest }
+      responses:
+        '204': { description: Kubeconfig updated }
+        '400': { description: Invalid request or kubeconfig }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Global administrator required }
+        '404': { description: Cluster not found }
+  /users/{user}:
+    parameters:
+      - $ref: '#/components/parameters/UserID'
+    delete:
+      summary: Delete a user and revoke their token (global administrator only)
+      responses:
+        '204': { description: Deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Global administrator required }
+        '404': { description: User not found }
+  /clusters/{cluster}/permissions/{user}:
+    parameters:
+      - $ref: '#/components/parameters/ClusterID'
+      - $ref: '#/components/parameters/UserID'
+    put:
+      summary: Set a user's role (cluster or global administrator)
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [role]
+              properties:
+                role: { type: string, enum: [read, write, admin] }
+      responses:
+        '204': { description: Permission set }
+        '400': { description: Invalid role }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster administrator required }
+        '404': { description: Cluster or user not found }
+    delete:
+      summary: Revoke a user's role (cluster or global administrator)
+      responses:
+        '204': { description: Permission revoked }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster administrator required }
+        '404': { description: Permission not found }
+  /clusters/{cluster}/services:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' }, { $ref: '#/components/parameters/Namespace' } ]
+    get:
+      summary: List services
+      responses:
+        '200': { $ref: '#/components/responses/Resources' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+        '502': { description: Kubernetes request failed }
+  /clusters/{cluster}/namespaces:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' } ]
+    get:
+      summary: List namespaces in a cluster
+      responses:
+        '200':
+          description: Namespace list
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: { type: string }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+        '502': { description: Kubernetes request failed }
+  /clusters/{cluster}/status:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' } ]
+    get:
+      summary: Connectivity and node health of the cluster
+      description: Always returns 200 when the check ran, even if the cluster is unreachable (state offline). Intended for polling at refreshIntervalSeconds, which is configured with CLUSTER_STATUS_REFRESH_SECONDS (default 30, 5-3600).
+      responses:
+        '200':
+          description: Cluster status
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/ClusterStatus' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+  /clusters/{cluster}/deployments:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' } ]
+    get:
+      summary: List deployments
+      parameters: [ { $ref: '#/components/parameters/Namespace' } ]
+      responses:
+        '200': { $ref: '#/components/responses/Resources' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+        '502': { description: Kubernetes request failed }
+    post:
+      summary: Create a deployment synchronously (write or admin role)
+      description: Creates a Deployment only, not a Service. The namespace must already exist. A timeout may leave the outcome unknown; check the deployment list before retrying.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                name: { type: string, default: nginx, description: Kubernetes DNS-1035 label, maxLength: 63 }
+                namespace: { type: string, default: default }
+                image: { type: string, default: 'nginx:stable', maxLength: 1024 }
+                replicas: { type: integer, format: int32, minimum: 0, default: 1 }
+                port: { type: integer, minimum: 1, maximum: 65535, default: 80, description: Container port }
+      responses:
+        '201':
+          description: Deployment created, not necessarily ready
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Resource' }
+        '400': { description: Invalid deployment request }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Write access required }
+        '404': { description: Cluster or Kubernetes namespace not found }
+        '409': { description: Deployment already exists }
+        '502': { description: Kubernetes request failed; outcome may be unknown }
+  /clusters/{cluster}/pods:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' }, { $ref: '#/components/parameters/Namespace' } ]
+    get:
+      summary: List pods
+      responses:
+        '200': { $ref: '#/components/responses/Resources' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+        '502': { description: Kubernetes request failed }
+  /clusters/{cluster}/routes:
+    parameters: [ { $ref: '#/components/parameters/ClusterID' } ]
+    get:
+      summary: List platform-managed HTTP routes
+      parameters: [ { $ref: '#/components/parameters/Namespace' } ]
+      responses:
+        '200':
+          description: Managed routes and Gateway status
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items]
+                properties:
+                  items: { type: array, items: { $ref: '#/components/schemas/Route' } }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Cluster access denied }
+        '502': { description: Kubernetes request failed }
+    post:
+      summary: Create an HTTP route on the shared Gateway and provision its Service (write or admin role)
+      description: The HTTPRoute attaches, through a cross-namespace parentRef, to the shared Gateway configured by GATEWAY_NAMESPACE, GATEWAY_NAME and GATEWAY_CLASS (defaults envoy-gateway-system, vibe-gateway, eg). The Gateway and its GatewayClass are created when missing; an existing Gateway is accepted only if its HTTP listener on port 80 has no hostname and allows routes from all namespaces. Requires Gateway API CRDs, an installed Envoy Gateway controller and Kubernetes RBAC for GatewayClasses, Gateways, HTTPRoutes, Deployments and Services. The namespace and Deployment must exist. Hostnames must be unique across the Gateway. The request does not guarantee readiness or external accessibility. Failure may leave Services behind.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RouteInput' }
+      responses:
+        '201':
+          description: Route created; readiness is asynchronous
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Route' }
+        '400': { description: Invalid request or unsupported Deployment selector }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Write access required }
+        '404': { description: Required Kubernetes resource not found }
+        '409': { description: Conflicting resource }
+        '502': { description: Kubernetes request failed; outcome may be unknown }
+  /clusters/{cluster}/namespaces/{namespace}/routes/{route}:
+    parameters:
+      - $ref: '#/components/parameters/ClusterID'
+      - { name: namespace, in: path, required: true, schema: { type: string } }
+      - { name: route, in: path, required: true, schema: { type: string } }
+    put:
+      summary: Update a managed route and its backend (write or admin role)
+      description: Name and namespace must match the path. Changing the backend creates a new Service and preserves the previous one. Failure may leave provisioned resources behind.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/RouteInput' }
+      responses:
+        '200':
+          description: Route updated; readiness is asynchronous
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Route' }
+        '400': { description: Invalid request }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Write access required }
+        '404': { description: Required resource not found }
+        '409': { description: Resource conflict or unmanaged route }
+        '502': { description: Kubernetes request failed; outcome may be unknown }
+    delete:
+      summary: Delete a managed HTTPRoute (write or admin role)
+      description: Preserves Services, Gateways and GatewayClass.
+      responses:
+        '204': { description: Route deleted }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '403': { description: Write access required }
+        '404': { description: Route not found }
+        '409': { description: Resource conflict or unmanaged route }
+        '502': { description: Kubernetes request failed; outcome may be unknown }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+  parameters:
+    ClusterID: { name: cluster, in: path, required: true, schema: { type: string } }
+    UserID: { name: user, in: path, required: true, schema: { type: string } }
+    Namespace:
+      name: namespace
+      in: query
+      required: false
+      description: Limit results to a namespace; omitted means all namespaces.
+      schema: { type: string }
+  schemas:
+    ClusterStatus:
+      type: object
+      required: [state, latencyMs, checkedAt, refreshIntervalSeconds]
+      properties:
+        state: { type: string, enum: [online, degraded, offline], description: degraded means at least one node is not Ready }
+        nodes:
+          type: object
+          description: Omitted when nodes cannot be listed (offline, or the credentials lack permission).
+          required: [total, ready]
+          properties:
+            total: { type: integer }
+            ready: { type: integer }
+        latencyMs: { type: integer }
+        checkedAt: { type: string, format: date-time }
+        refreshIntervalSeconds: { type: integer, description: Suggested polling interval }
+        error: { type: string, description: Sanitized failure reason when offline }
+    RouteInput:
+      type: object
+      description: Unknown properties are rejected.
+      required: [name, namespace, hostname, deployment, servicePort, targetPort]
+      properties:
+        name: { type: string, description: DNS-1035 label, maxLength: 63 }
+        namespace: { type: string }
+        hostname: { type: string, description: DNS hostname without wildcard }
+        deployment: { type: string, description: Existing Deployment in the same namespace }
+        servicePort: { type: integer, minimum: 1, maximum: 65535 }
+        targetPort: { type: integer, minimum: 1, maximum: 65535, description: Port on the workload pods }
+    Route:
+      allOf:
+        - $ref: '#/components/schemas/RouteInput'
+        - type: object
+          required: [service, gateway, generation, addresses, conditions]
+          properties:
+            service: { type: string }
+            gateway: { type: string, description: Shared Gateway as namespace/name }
+            generation: { type: integer, format: int64 }
+            addresses: { type: array, items: { type: string }, description: Gateway-reported addresses; not necessarily externally reachable }
+            conditions:
+              type: array
+              description: HTTPRoute parent conditions reported by the controller
+              items: { type: object, additionalProperties: true }
+    Cluster:
+      type: object
+      required: [id, name]
+      properties:
+        id: { type: string }
+        name: { type: string }
+    Resource:
+      type: object
+      required: [name, namespace, ready, replicas]
+      properties:
+        name: { type: string }
+        namespace: { type: string }
+        status: { type: string, description: Pod phase }
+        ready: { type: integer, description: Deployment ready replicas }
+        replicas: { type: integer, description: Deployment desired replicas }
+        type: { type: string, description: Service type }
+        clusterIP: { type: string }
+  responses:
+    Unauthorized:
+      description: Missing or invalid bearer token
+    Resources:
+      description: Resource list
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [items]
+            properties:
+              items:
+                type: array
+                items: { $ref: '#/components/schemas/Resource' }

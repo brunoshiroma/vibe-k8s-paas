@@ -1,0 +1,59 @@
+{
+  "name": "Vibe K8s PaaS",
+  "image": "mcr.microsoft.com/devcontainers/go:1-trixie",
+  "features": {
+    "ghcr.io/devcontainers/features/node:2.1.2": {
+      "version": "22"
+    },
+    "ghcr.io/devcontainers/features/docker-in-docker:4": {
+      "version": "latest",
+      "moby": false,
+      "installDockerBuildx": true,
+      "dockerDashComposeVersion": "v2"
+    },
+    "ghcr.io/meaningful-ooo/devcontainer-features/homebrew:2": {}
+  },
+  "postStartCommand": {
+    "kind": "go install sigs.k8s.io/kind@v0.33.0",
+    "helm": "curl https://raw.githubusercontent.com/helm/helm/main/scripts/get-helm-4 | bash",
+    "kubectl":"brew install kubectl"
+  },
+  "privileged": true,
+  "forwardPorts": [
+    3000,
+    5173,
+    8080,
+    5432,
+    6379,
+    8082
+  ],
+  "portsAttributes": {
+    "3000": {
+      "label": "Portal (Compose)"
+    },
+    "5173": {
+      "label": "Portal (Vite)"
+    },
+    "8080": {
+      "label": "API"
+    },
+    "5432": {
+      "label": "PostgreSQL"
+    },
+    "6379": {
+      "label": "Redis"
+    },
+    "8082": {
+      "label": "Envoy Gateway (HTTP)"
+    }
+  },
+  "customizations": {
+    "vscode": {
+      "extensions": [
+        "golang.go",
+        "ms-azuretools.vscode-containers"
+      ]
+    }
+  },
+  "remoteUser": "vscode"
+}

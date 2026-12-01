@@ -1,0 +1,41 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: vibe
+      POSTGRES_USER: vibe
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vibe-local}
+    ports: ["5432:5432"]
+    volumes: [postgres-data:/var/lib/postgresql/data]
+    healthcheck: {test: ["CMD-SHELL", "pg_isready -U vibe"], interval: 5s, timeout: 3s, retries: 20}
+  redis:
+    image: redis:7-alpine
+    ports: ["6379:6379"]
+  api:
+    build: ../../backend
+    environment:
+      PORT: 8080
+      DATABASE_URL: postgres://vibe:${POSTGRES_PASSWORD:-vibe-local}@postgres:5432/vibe?sslmode=disable
+      QUEUE_URL: redis://redis:6379
+      CLUSTER_STATUS_REFRESH_SECONDS: ${CLUSTER_STATUS_REFRESH_SECONDS:-30}
+      GATEWAY_NAMESPACE: ${GATEWAY_NAMESPACE:-envoy-gateway-system}
+      GATEWAY_NAME: ${GATEWAY_NAME:-vibe-gateway}
+      GATEWAY_CLASS: ${GATEWAY_CLASS:-eg}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:?Set BOOTSTRAP_TOKEN}
+      KUBECONFIG_ENCRYPTION_KEY: ${KUBECONFIG_ENCRYPTION_KEY:?Set KUBECONFIG_ENCRYPTION_KEY}
+    depends_on: {postgres: {condition: service_healthy}, redis: {condition: service_started}}
+    ports: ["8080:8080"]
+  worker:
+    build:
+      context: ../../backend
+    environment:
+      QUEUE_URL: redis://redis:6379
+      DATABASE_URL: postgres://vibe:${POSTGRES_PASSWORD:-vibe-local}@postgres:5432/vibe
+    command: ["/worker"]
+    depends_on: [redis, postgres]
+  frontend:
+    build: ../../frontend
+    depends_on: [api]
+    ports: ["3000:80"]
+volumes:
+  postgres-data:
