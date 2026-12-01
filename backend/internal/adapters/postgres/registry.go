@@ -3,10 +3,12 @@ package postgres
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 
 	"github.com/lib/pq"
+	"github.com/vibe-k8s-paas/backend/internal/domain"
 )
 
 var (
@@ -47,7 +49,22 @@ CREATE TABLE IF NOT EXISTS vibe_audit (
  id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
  actor text NOT NULL, action text NOT NULL, cluster_id text NOT NULL,
  correlation_id text NOT NULL, created_at timestamptz NOT NULL DEFAULT now()
-);`)
+);
+CREATE TABLE IF NOT EXISTS vibe_jobs (
+ id text PRIMARY KEY,
+ cluster_id text NOT NULL REFERENCES vibe_clusters(id) ON DELETE CASCADE,
+ type text NOT NULL,
+ status text NOT NULL CHECK (status IN ('queued', 'running', 'succeeded', 'failed')),
+ actor text NOT NULL,
+ correlation_id text NOT NULL,
+ payload jsonb NOT NULL,
+ result jsonb,
+ error text,
+ created_at timestamptz NOT NULL DEFAULT now(),
+ started_at timestamptz,
+ finished_at timestamptz
+);
+CREATE INDEX IF NOT EXISTS vibe_jobs_cluster_created_idx ON vibe_jobs (cluster_id, created_at DESC);`)
 	if err != nil {
 		db.Close()
 		return nil, err
@@ -145,16 +162,106 @@ func (s *Registry) Revoke(ctx context.Context, clusterID, userID, actor, correla
 	})
 }
 
-func (s *Registry) AuditDeploymentCreate(ctx context.Context, actor, clusterID, namespace, name, correlation string) error {
-	return s.mutate(ctx, actor, "deployment.create.attempt:"+namespace+"/"+name, clusterID, correlation, func(*sql.Tx) error {
-		return nil
+// CreateJob stores a queued job and its audit record in one transaction. The
+// audit row is written before the API publishes the job to the queue.
+func (s *Registry) CreateJob(ctx context.Context, job domain.Job) error {
+	return s.mutate(ctx, job.Actor, "job.create:"+job.Type+":"+job.ID, job.ClusterID, job.CorrelationID, func(tx *sql.Tx) error {
+		_, err := tx.ExecContext(ctx, `INSERT INTO vibe_jobs (id,cluster_id,type,status,actor,correlation_id,payload)
+VALUES ($1,$2,$3,$4,$5,$6,$7)`, job.ID, job.ClusterID, job.Type, job.Status, job.Actor, job.CorrelationID, string(job.Payload))
+		return err
 	})
 }
 
-func (s *Registry) AuditRouteMutation(ctx context.Context, actor, clusterID, action, namespace, name, correlation string) error {
-	return s.mutate(ctx, actor, "route."+action+".attempt:"+namespace+"/"+name, clusterID, correlation, func(*sql.Tx) error {
+// Job returns a persisted job.
+func (s *Registry) Job(ctx context.Context, id string) (domain.Job, error) {
+	var job domain.Job
+	var payload, result []byte
+	var started, finished sql.NullTime
+	var message sql.NullString
+	err := s.db.QueryRowContext(ctx, `SELECT id,cluster_id,type,status,payload,result,error,created_at,started_at,finished_at
+FROM vibe_jobs WHERE id=$1`, id).
+		Scan(&job.ID, &job.ClusterID, &job.Type, &job.Status, &payload, &result, &message, &job.CreatedAt, &started, &finished)
+	if err != nil {
+		return domain.Job{}, translate(err)
+	}
+	job.Payload = payload
+	if result != nil {
+		job.Result = result
+	}
+	job.Error = message.String
+	if started.Valid {
+		job.StartedAt = &started.Time
+	}
+	if finished.Valid {
+		job.FinishedAt = &finished.Time
+	}
+	return job, nil
+}
+
+// StartJob atomically claims a queued job. It returns false when another worker
+// already claimed the job or when it reached a terminal state.
+func (s *Registry) StartJob(ctx context.Context, id string) (bool, error) {
+	result, err := s.db.ExecContext(ctx, `UPDATE vibe_jobs SET status=$2, started_at=now() WHERE id=$1 AND status=$3`, id, domain.JobRunning, domain.JobQueued)
+	if err != nil {
+		return false, err
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	if affected == 1 {
+		return true, nil
+	}
+	var status string
+	err = s.db.QueryRowContext(ctx, `SELECT status FROM vibe_jobs WHERE id=$1`, id).Scan(&status)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, ErrNotFound
+	}
+	if err != nil {
+		return false, err
+	}
+	return false, nil
+}
+
+// FinishJob records the terminal state and an audit entry. Finishing an
+// already-finished job is a no-op so that redelivered messages stay harmless.
+func (s *Registry) FinishJob(ctx context.Context, id, status string, result json.RawMessage, message string) error {
+	if status != domain.JobSucceeded && status != domain.JobFailed {
+		return fmt.Errorf("invalid final job status %q", status)
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var clusterID, jobType, actor, correlation, current string
+	err = tx.QueryRowContext(ctx, `SELECT cluster_id,type,actor,correlation_id,status FROM vibe_jobs WHERE id=$1 FOR UPDATE`, id).
+		Scan(&clusterID, &jobType, &actor, &correlation, &current)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if current == domain.JobSucceeded || current == domain.JobFailed {
 		return nil
-	})
+	}
+	var resultValue, messageValue any
+	if len(result) > 0 {
+		resultValue = string(result)
+	}
+	if message != "" {
+		messageValue = message
+	}
+	if _, err = tx.ExecContext(ctx, `UPDATE vibe_jobs SET status=$2, result=$3, error=$4, started_at=COALESCE(started_at, now()), finished_at=now() WHERE id=$1`,
+		id, status, resultValue, messageValue); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO vibe_audit (actor,action,cluster_id,correlation_id) VALUES ($1,$2,$3,$4)`,
+		actor, "job."+status+":"+jobType, clusterID, correlation); err != nil {
+		return fmt.Errorf("audit: %w", err)
+	}
+	return tx.Commit()
 }
 
 func (s *Registry) mutate(ctx context.Context, actor, action, clusterID, correlation string, fn func(*sql.Tx) error) error {
@@ -193,8 +300,13 @@ func translate(err error) error {
 		return ErrNotFound
 	}
 	var pqErr *pq.Error
-	if errors.As(err, &pqErr) && pqErr.Code == "23505" {
-		return ErrConflict
+	if errors.As(err, &pqErr) {
+		switch pqErr.Code {
+		case "23505": // unique_violation
+			return ErrConflict
+		case "23503": // foreign_key_violation, such as an unknown cluster
+			return ErrNotFound
+		}
 	}
 	return err
 }

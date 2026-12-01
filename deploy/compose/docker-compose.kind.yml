@@ -3,6 +3,10 @@ services:
     networks:
       - default
       - kind
+  worker:
+    networks:
+      - default
+      - kind
 
 networks:
   kind:

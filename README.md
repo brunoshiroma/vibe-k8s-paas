@@ -1,8 +1,8 @@
 # Vibe K8s PaaS
 
-MVP de uma plataforma de controle para workloads Kubernetes. O repositório contém uma API e um worker em Go, um portal React/Vite e configurações locais para Docker Compose, Podman e Kind. Consulte [docs/architecture.md](docs/architecture.md) para detalhes da arquitetura.
+MVP de uma plataforma de controle para workloads Kubernetes. O repositório contém uma API e um worker em Go, um portal React/Vite, RabbitMQ para processamento assíncrono e configurações locais para Docker Compose, Podman e Kind. Consulte [docs/architecture.md](docs/architecture.md) para detalhes da arquitetura.
 
-> O projeto ainda é um MVP: listagens, criação de deployments e gerenciamento de rotas HTTP são funcionais; escala e exclusão de workloads e o processamento de jobs ainda não estão implementados.
+> O projeto ainda é um MVP: listagens, criação de deployments e gerenciamento de rotas HTTP são funcionais. Criações e alterações no Kubernetes são enfileiradas no RabbitMQ e aplicadas pelo worker; escala e exclusão de deployments ainda não estão implementadas.
 
 ## Pré-requisitos
 
@@ -26,11 +26,12 @@ make dev
 
 Nas próximas execuções, defina as mesmas variáveis com os valores guardados antes de executar `make dev`; não gere uma nova chave para um banco existente.
 
-Esse comando constrói as imagens e inicia PostgreSQL, Redis, API, worker e portal em segundo plano. Acesse:
+Esse comando constrói as imagens e inicia PostgreSQL, RabbitMQ, API, worker e portal em segundo plano. Acesse:
 
 - Portal: <http://localhost:3000>
 - API: <http://localhost:8080>
 - Verificação de saúde: <http://localhost:8080/healthz>
+- RabbitMQ (management): <http://localhost:15672> (usuário `vibe`; senha definida por `RABBITMQ_PASSWORD`, padrão `vibe-local`)
 
 Para acompanhar os serviços ou pará-los:
 
@@ -41,7 +42,7 @@ make down
 
 Os dados do PostgreSQL ficam no volume `postgres-data` e permanecem após `make down`. Para removê-los também, execute `docker compose -f deploy/compose/docker-compose.yml down -v`.
 
-Por padrão, o Compose usa a senha local `vibe-local` para o PostgreSQL. É possível substituí-la definindo `POSTGRES_PASSWORD` no ambiente antes de iniciar os serviços. Não use a senha padrão fora do desenvolvimento local.
+Por padrão, o Compose usa a senha local `vibe-local` para o PostgreSQL e para o RabbitMQ. É possível substituí-las definindo `POSTGRES_PASSWORD` e `RABBITMQ_PASSWORD` no ambiente antes de iniciar os serviços. Não use as senhas padrão fora do desenvolvimento local.
 
 **Guarde a chave de criptografia**: ela deve permanecer a mesma entre reinícios. Se for perdida ou alterada, os kubeconfigs já cadastrados não poderão ser descriptografados. Armazene a chave e o token de administrador em um gerenciador de segredos, fora do repositório. O token de administrador precisa ter ao menos 32 caracteres e deve ser aleatório. Sua substituição invalida o token anterior. Em produção, use TLS para o portal, a API e a conexão PostgreSQL, além de credenciais próprias para o banco.
 
@@ -80,7 +81,7 @@ cd frontend && npm install && npm run dev
 ```
 
 O servidor Vite fica em <http://localhost:5173>. A API inicia em <http://localhost:8080>; configure `PORT` para alterar essa porta. O worker pode ser executado com `cd backend && go run ./cmd/worker`.
-O servidor Vite encaminha `/api` e `/healthz` para `http://localhost:8080`; use `API_PROXY_TARGET` para alterar o destino. Para executar a API diretamente, defina `DATABASE_URL`, `BOOTSTRAP_TOKEN` e `KUBECONFIG_ENCRYPTION_KEY` no ambiente. A API cria as tabelas necessárias ao iniciar e precisa ter acesso ao PostgreSQL.
+O servidor Vite encaminha `/api` e `/healthz` para `http://localhost:8080`; use `API_PROXY_TARGET` para alterar o destino. Para executar a API diretamente, defina `DATABASE_URL`, `RABBITMQ_URL`, `BOOTSTRAP_TOKEN` e `KUBECONFIG_ENCRYPTION_KEY` no ambiente. O worker exige `DATABASE_URL`, `RABBITMQ_URL`, `KUBECONFIG_ENCRYPTION_KEY` e as variáveis `GATEWAY_*`. A API cria as tabelas necessárias ao iniciar e precisa ter acesso ao PostgreSQL e ao RabbitMQ.
 
 Status do cluster: `GET /api/v1/clusters/{cluster}/status` retorna `online`, `degraded` (algum node não está `Ready`) ou `offline`, com contagem de nodes e latência. O portal consulta esse endpoint por polling e usa o intervalo informado pela API (`refreshIntervalSeconds`). Configure-o com `CLUSTER_STATUS_REFRESH_SECONDS` (padrão `30`, entre `5` e `3600`). WebSocket não é usado: o navegador não consegue enviar o header `Authorization` em conexões WebSocket, e o token não deve ir na URL.
 
@@ -134,7 +135,18 @@ curl -sS -X POST "http://localhost:8080/api/v1/clusters/CLUSTER_ID/deployments" 
   -H 'Content-Type: application/json' -d '{}'
 ```
 
-Envie `name`, `namespace`, `image`, `replicas` e `port` para substituir os padrões. A criação é síncrona e retorna `201` quando o Kubernetes aceita o Deployment, não quando os pods ficam prontos. Não cria Service nem expõe a aplicação. A tentativa é registrada em `vibe_audit` antes da chamada ao Kubernetes; o registro não garante que a criação tenha sido concluída. Após timeout ou falha de conexão, verifique a listagem antes de repetir a chamada, pois o resultado pode ser indeterminado.
+Envie `name`, `namespace`, `image`, `replicas` e `port` para substituir os padrões. A criação é assíncrona: a API valida a requisição, grava um job em `vibe_jobs`, registra a tentativa em `vibe_audit`, publica no RabbitMQ e responde `202` com o job e o header `Location`. O worker cria o Deployment; acompanhe o resultado em `GET /api/v1/jobs/{id}`. Sucesso significa que o Kubernetes aceitou o Deployment, não que os pods ficaram prontos. Não cria Service nem expõe a aplicação.
+
+### Operações assíncronas com RabbitMQ
+
+Criação de deployments e criação, edição e exclusão de rotas HTTP passam por uma fila durável (`vibe.jobs`). O fluxo é:
+
+1. A API autoriza, valida o corpo, grava o job (`queued`) e a auditoria em uma transação.
+2. A API publica a mensagem com confirmação do broker; se a publicação falhar, o job é marcado como `failed` e a API responde `503`.
+3. O worker consome a mensagem, busca e descriptografa o kubeconfig do cluster, aplica a alteração no Kubernetes e grava `succeeded` ou `failed` com um motivo sanitizado.
+4. O cliente consulta `GET /api/v1/jobs/{id}` até o estado terminal. O portal faz esse acompanhamento automaticamente.
+
+A entrega é pelo menos uma vez. Um worker pode receber a mesma mensagem após falha de conexão; jobs já concluídos são ignorados. Kubeconfigs nunca entram no payload da fila nem nos logs; o worker os obtém do PostgreSQL usando a mesma `KUBECONFIG_ENCRYPTION_KEY` da API.
 
 ## Dev Container no VS Code
 
@@ -146,7 +158,7 @@ O diretório `.devcontainer` configura um ambiente com Go 1.22, Node.js 22 e Doc
 4. No terminal do container, execute `make dev`.
 5. Abra a porta 3000 para o portal ou a porta 8080 para a API.
 
-O container inclui Go 1.22, Node.js 22 e um daemon Docker-in-Docker; não depende do socket Docker do host. Para rodar os testes dentro do container, use `make test`. As portas 5173 (Vite), 5432 (PostgreSQL) e 6379 (Redis) também são encaminhadas. A primeira abertura constrói o container de desenvolvimento; a primeira execução de `make dev` constrói as imagens da aplicação.
+O container inclui Go 1.22, Node.js 22 e um daemon Docker-in-Docker; não depende do socket Docker do host. Para rodar os testes dentro do container, use `make test`. As portas 5173 (Vite), 5432 (PostgreSQL), 5672 (RabbitMQ AMQP) e 15672 (RabbitMQ management) também são encaminhadas. A primeira abertura constrói o container de desenvolvimento; a primeira execução de `make dev` constrói as imagens da aplicação.
 
 ## Cluster Kubernetes local (opcional)
 
@@ -165,7 +177,7 @@ O Kind expõe as portas 8081 (HTTP) e 8443 (HTTPS) no host para ingress. Esses c
 
 Instale o Envoy Gateway e as CRDs da Gateway API no cluster, registre o cluster e conceda ao usuário da plataforma a permissão `write` ou `admin`. O kubeconfig cadastrado também precisa de permissões Kubernetes para consultar Deployments e listar/criar Services, GatewayClasses, Gateways e HTTPRoutes; para editar ou excluir rotas, precisa de `update` ou `delete` em HTTPRoutes. Listagem em todos os namespaces exige as permissões correspondentes em todo o cluster.
 
-No portal, selecione o cluster e, em **Rotas HTTP**, informe nome da rota, namespace, hostname, Deployment existente, porta do Service e porta dos pods. O Deployment deve usar um seletor `matchLabels` não vazio, sem `matchExpressions`. A plataforma cria um Service dedicado e uma HTTPRoute cujo `parentRefs` aponta para o Gateway compartilhado `vibe-gateway` em `envoy-gateway-system` (listener `http`, porta 80). Todas as rotas usam o mesmo endereço e são separadas por hostname, que deve ser único. O Gateway e a GatewayClass `eg` são criados se não existirem (por exemplo, quando `make gateway-up` não foi executado); um Gateway existente nunca é alterado e só é aceito se o listener HTTP da porta 80 não tiver hostname e permitir rotas de todos os namespaces. Os nomes podem ser alterados pelas variáveis da API `GATEWAY_NAMESPACE`, `GATEWAY_NAME` e `GATEWAY_CLASS`. Rotas criadas por versões anteriores (Gateway `vibe-envoy` por namespace) passam a usar o Gateway compartilhado ao serem editadas. A listagem mostra as condições da rota e os endereços informados pelo Gateway; criação não significa que o controlador já aceitou ou programou a rota. O link **Testar HTTP** abre o hostname na porta HTTP padrão e depende de DNS e acesso externo configurados.
+No portal, selecione o cluster e, em **Rotas HTTP**, informe nome da rota, namespace, hostname, Deployment existente, porta do Service e porta dos pods. O Deployment deve usar um seletor `matchLabels` não vazio, sem `matchExpressions`. A plataforma cria um Service dedicado e uma HTTPRoute cujo `parentRefs` aponta para o Gateway compartilhado `vibe-gateway` em `envoy-gateway-system` (listener `http`, porta 80). Todas as rotas usam o mesmo endereço e são separadas por hostname, que deve ser único. O Gateway e a GatewayClass `eg` são criados se não existirem (por exemplo, quando `make gateway-up` não foi executado); um Gateway existente nunca é alterado e só é aceito se o listener HTTP da porta 80 não tiver hostname e permitir rotas de todos os namespaces. Os nomes podem ser alterados pelas variáveis da API e do worker `GATEWAY_NAMESPACE`, `GATEWAY_NAME` e `GATEWAY_CLASS`. Rotas criadas por versões anteriores (Gateway `vibe-envoy` por namespace) passam a usar o Gateway compartilhado ao serem editadas. A listagem mostra as condições da rota e os endereços informados pelo Gateway; criação não significa que o controlador já aceitou ou programou a rota. O link **Testar HTTP** abre o hostname na porta HTTP padrão e depende de DNS e acesso externo configurados.
 
 É possível editar hostname, Deployment e portas, ou excluir a HTTPRoute. Services anteriores, Gateway e GatewayClass são preservados para não interromper outros usuários; remova-os manualmente apenas após verificar suas dependências. Falhas e timeouts podem deixar recursos parcialmente criados: consulte as rotas e os recursos Kubernetes antes de repetir ou limpar. As tentativas de criação, atualização e exclusão são auditadas.
 
@@ -175,11 +187,11 @@ No portal, selecione o cluster e, em **Rotas HTTP**, informe nome da rota, names
 
 O cluster `vibe` criado por `make kind-up` publica a API Kubernetes no loopback do host. Para que a API da plataforma no Compose possa acessá-la, conecte o serviço à rede Docker `kind` e use o kubeconfig interno do Kind. É necessário ter `kind` e `jq` instalados. Não altere o kubeconfig usado pelo `kubectl` no host.
 
-Com o cluster e a stack já iniciados, reconstrua somente a API:
+Com o cluster e a stack já iniciados, reconstrua a API e o worker (o worker aplica as alterações no cluster):
 
 ```sh
 docker compose -f deploy/compose/docker-compose.yml \
-  -f deploy/compose/docker-compose.kind.yml up -d --build --no-deps api
+  -f deploy/compose/docker-compose.kind.yml up -d --build --no-deps api worker
 ```
 
 Nas próximas inicializações, `make dev` usa automaticamente essa configuração quando a rede Docker `kind` já existe. Se criar o Kind depois de iniciar a stack, execute `make dev` novamente. Ao usar `docker compose` diretamente, inclua também `-f deploy/compose/docker-compose.kind.yml`.

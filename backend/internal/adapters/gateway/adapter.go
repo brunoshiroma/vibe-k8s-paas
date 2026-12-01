@@ -4,7 +4,7 @@ import "context"
 
 type RouteRequest struct {
 	Namespace, GatewayName, Hostname, ServiceName string
-	ServicePort int32
+	ServicePort                                   int32
 }
 
 func ValidateRoute(_ context.Context, req RouteRequest) error {
@@ -15,5 +15,7 @@ func ValidateRoute(_ context.Context, req RouteRequest) error {
 }
 
 var errInvalidRoute = &validationError{}
+
 type validationError struct{}
+
 func (*validationError) Error() string { return "hostname, namespace, service and port are required" }

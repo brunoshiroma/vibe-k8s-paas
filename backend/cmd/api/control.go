@@ -7,27 +7,24 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
-	"crypto/x509"
 	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
 	"log"
-	"net"
 	"net/http"
 	"strings"
-	"syscall"
 	"time"
 
 	kubeadapter "github.com/vibe-k8s-paas/backend/internal/adapters/kubernetes"
 	"github.com/vibe-k8s-paas/backend/internal/adapters/postgres"
-	appsv1 "k8s.io/api/apps/v1"
-	corev1 "k8s.io/api/core/v1"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
+	"github.com/vibe-k8s-paas/backend/internal/domain"
+	"github.com/vibe-k8s-paas/backend/internal/jobs"
+	"github.com/vibe-k8s-paas/backend/internal/k8sops"
+	"github.com/vibe-k8s-paas/backend/internal/ports"
 	"k8s.io/apimachinery/pkg/api/validation"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	utilvalidation "k8s.io/apimachinery/pkg/util/validation"
 	"k8s.io/client-go/dynamic"
 	"k8s.io/client-go/kubernetes"
 )
@@ -44,19 +41,30 @@ type registry interface {
 	Role(context.Context, string, string) (string, error)
 	Grant(context.Context, string, string, string, string, string) error
 	Revoke(context.Context, string, string, string, string) error
-	AuditDeploymentCreate(context.Context, string, string, string, string, string) error
-	AuditRouteMutation(context.Context, string, string, string, string, string, string) error
+	CreateJob(context.Context, domain.Job) error
+	Job(context.Context, string) (domain.Job, error)
+	FinishJob(context.Context, string, string, json.RawMessage, string) error
 }
 
 type controlAPI struct {
 	store         registry
+	queue         ports.JobQueue
 	adminHash     [32]byte
 	cipher        cipher.AEAD
 	client        func([]byte) (kubernetes.Interface, error)
 	dynamicClient func([]byte) (dynamic.Interface, error)
 	statusEvery   time.Duration
-	gateway       gatewayRef
+	gateway       k8sops.Gateway
 }
+
+// unavailableQueue keeps the API safe to construct in tests and fails closed
+// when no queue was wired.
+type unavailableQueue struct{}
+
+func (unavailableQueue) Publish(context.Context, domain.Job) error {
+	return errors.New("job queue is not configured")
+}
+func (unavailableQueue) Close() error { return nil }
 
 type identity struct {
 	id     string
@@ -79,11 +87,11 @@ func newControlAPI(store registry, token string, key []byte) (*controlAPI, error
 		return nil, err
 	}
 	return &controlAPI{
-		store: store, adminHash: sha256.Sum256([]byte(token)), cipher: gcm,
+		store: store, queue: unavailableQueue{}, adminHash: sha256.Sum256([]byte(token)), cipher: gcm,
 		client:        func(b []byte) (kubernetes.Interface, error) { return kubeadapter.Client(b) },
 		dynamicClient: func(b []byte) (dynamic.Interface, error) { return kubeadapter.DynamicClient(b) },
 		statusEvery:   defaultStatusInterval,
-		gateway:       defaultGateway,
+		gateway:       k8sops.DefaultGateway,
 	}, nil
 }
 
@@ -107,6 +115,7 @@ func (a *controlAPI) routes() http.Handler {
 	mux.HandleFunc("POST /api/v1/clusters/{cluster}/routes", a.authenticate(a.createRoute))
 	mux.HandleFunc("PUT /api/v1/clusters/{cluster}/namespaces/{namespace}/routes/{route}", a.authenticate(a.updateRoute))
 	mux.HandleFunc("DELETE /api/v1/clusters/{cluster}/namespaces/{namespace}/routes/{route}", a.authenticate(a.deleteRoute))
+	mux.HandleFunc("GET /api/v1/jobs/{job}", a.authenticate(a.getJob))
 	mux.HandleFunc("/api/v1/", apiHandler)
 	return mux
 }
@@ -167,67 +176,79 @@ func (a *controlAPI) createDeployment(w http.ResponseWriter, r *http.Request, wh
 	if !a.allowedRole(w, r, who, "write") {
 		return
 	}
-	input := struct {
-		Name      string `json:"name"`
-		Namespace string `json:"namespace"`
-		Image     string `json:"image"`
-		Replicas  int32  `json:"replicas"`
-		Port      int32  `json:"port"`
-	}{Name: "nginx", Namespace: "default", Image: "nginx:stable", Replicas: 1, Port: 80}
+	input := jobs.DeploymentSpec{Name: "nginx", Namespace: "default", Image: "nginx:stable", Replicas: 1, Port: 80}
 	if !decode(w, r, &input) {
 		return
 	}
-	if len(utilvalidation.IsDNS1035Label(input.Name)) != 0 ||
-		len(validation.ValidateNamespaceName(input.Namespace, false)) != 0 ||
-		input.Image == "" || len(input.Image) > 1024 || strings.ContainsAny(input.Image, " \t\r\n") ||
-		input.Replicas < 0 || input.Port < 1 || input.Port > 65535 {
-		writeProblem(w, r, http.StatusBadRequest, "Invalid deployment", "Use a Kubernetes label for name, a valid namespace and image, non-negative replicas and a port from 1 to 65535")
+	spec := k8sops.DeploymentSpec{Name: input.Name, Namespace: input.Namespace, Image: input.Image, Replicas: input.Replicas, Port: input.Port}
+	if err := spec.Validate(); err != nil {
+		writeProblem(w, r, http.StatusBadRequest, "Invalid deployment", err.Error())
 		return
 	}
-	client, ok := a.kubernetesClient(w, r)
-	if !ok {
-		return
-	}
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
-	defer cancel()
-	if err := a.store.AuditDeploymentCreate(ctx, who.id, r.PathValue("cluster"), input.Namespace, input.Name, correlationID(r)); err != nil {
+	payload, err := jobs.Marshal(input)
+	if err != nil {
 		a.fail(w, r, err)
 		return
 	}
-	labels := map[string]string{"app": input.Name}
-	deployment := &appsv1.Deployment{
-		ObjectMeta: metav1.ObjectMeta{Name: input.Name, Namespace: input.Namespace},
-		Spec: appsv1.DeploymentSpec{
-			Replicas: &input.Replicas,
-			Selector: &metav1.LabelSelector{MatchLabels: labels},
-			Template: corev1.PodTemplateSpec{
-				ObjectMeta: metav1.ObjectMeta{Labels: labels},
-				Spec: corev1.PodSpec{Containers: []corev1.Container{{
-					Name: input.Name, Image: input.Image, Ports: []corev1.ContainerPort{{ContainerPort: input.Port}},
-				}}},
-			},
-		},
-	}
-	created, err := client.AppsV1().Deployments(input.Namespace).Create(ctx, deployment, metav1.CreateOptions{})
+	a.enqueue(w, r, who, jobs.TypeDeploymentCreate, payload)
+}
+
+// enqueue persists a job and publishes it to the durable queue. The response is
+// only sent after the broker confirms the message, so a 202 always means the
+// worker will eventually see the job.
+func (a *controlAPI) enqueue(w http.ResponseWriter, r *http.Request, who identity, jobType string, payload json.RawMessage) {
+	id, err := randomHex(16)
 	if err != nil {
-		log.Printf("kubernetes deployment create failed: correlation_id=%s error_type=%T", correlationID(r), err)
-		switch {
-		case apierrors.IsAlreadyExists(err):
-			writeProblem(w, r, http.StatusConflict, "Conflict", "A deployment with that name already exists in the namespace")
-		case apierrors.IsNotFound(err):
-			writeProblem(w, r, http.StatusNotFound, "Not found", "Kubernetes namespace not found")
-		case apierrors.IsInvalid(err), apierrors.IsBadRequest(err):
-			writeProblem(w, r, http.StatusBadRequest, "Invalid deployment", "Kubernetes rejected the deployment specification")
-		default:
-			writeProblem(w, r, http.StatusBadGateway, "Kubernetes request failed", kubernetesErrorDetail(err))
-		}
+		a.fail(w, r, err)
 		return
 	}
-	var replicas int32
-	if created.Spec.Replicas != nil {
-		replicas = *created.Spec.Replicas
+	job := domain.Job{
+		ID: id, ClusterID: r.PathValue("cluster"), Type: jobType, Status: domain.JobQueued,
+		Actor: who.id, CorrelationID: correlationID(r), Payload: payload, CreatedAt: time.Now().UTC(),
 	}
-	writeJSON(w, http.StatusCreated, resource{Name: created.Name, Namespace: created.Namespace, Ready: created.Status.ReadyReplicas, Replicas: replicas})
+	if err := a.store.CreateJob(r.Context(), job); err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	// Publish independently of the client connection: a disconnect must not
+	// leave a persisted job that was never delivered.
+	publishCtx, publishCancel := context.WithTimeout(context.WithoutCancel(r.Context()), 10*time.Second)
+	defer publishCancel()
+	if err := a.queue.Publish(publishCtx, job); err != nil {
+		log.Printf("job publish failed: correlation_id=%s job=%s error_type=%T", correlationID(r), id, err)
+		finishCtx, finishCancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer finishCancel()
+		if err := a.store.FinishJob(finishCtx, id, domain.JobFailed, nil, "The job could not be queued; retry later"); err != nil {
+			log.Printf("could not mark unpublished job %s as failed: %v", id, err)
+		}
+		writeProblem(w, r, http.StatusServiceUnavailable, "Queue unavailable", "The job could not be queued; retry later")
+		return
+	}
+	w.Header().Set("Location", "/api/v1/jobs/"+id)
+	writeJSON(w, http.StatusAccepted, job)
+}
+
+func (a *controlAPI) getJob(w http.ResponseWriter, r *http.Request, who identity) {
+	job, err := a.store.Job(r.Context(), r.PathValue("job"))
+	if errors.Is(err, postgres.ErrNotFound) {
+		writeProblem(w, r, http.StatusNotFound, "Not found", "Job not found")
+		return
+	}
+	if err != nil {
+		a.fail(w, r, err)
+		return
+	}
+	if !who.global {
+		if _, err := a.store.Role(r.Context(), who.id, job.ClusterID); errors.Is(err, postgres.ErrNotFound) {
+			// Do not reveal the existence of jobs in clusters the caller cannot read.
+			writeProblem(w, r, http.StatusNotFound, "Not found", "Job not found")
+			return
+		} else if err != nil {
+			a.fail(w, r, err)
+			return
+		}
+	}
+	writeJSON(w, http.StatusOK, job)
 }
 
 func globalOnly(w http.ResponseWriter, r *http.Request, who identity) bool {
@@ -479,29 +500,7 @@ func (a *controlAPI) clusterConfig(w http.ResponseWriter, r *http.Request) ([]by
 	return config, true
 }
 
-func kubernetesErrorDetail(err error) string {
-	var dnsErr *net.DNSError
-	var unknownCA x509.UnknownAuthorityError
-	var hostname x509.HostnameError
-	var invalidCert x509.CertificateInvalidError
-	var netErr net.Error
-	switch {
-	case apierrors.IsForbidden(err):
-		return "Kubernetes denied access; check the kubeconfig's RBAC permissions"
-	case apierrors.IsUnauthorized(err):
-		return "Kubernetes rejected the kubeconfig credentials"
-	case errors.As(err, &unknownCA), errors.As(err, &hostname), errors.As(err, &invalidCert):
-		return "Kubernetes TLS certificate verification failed; check the server address and certificate authority"
-	case errors.Is(err, syscall.ECONNREFUSED):
-		return "Kubernetes connection refused; verify that the server address is reachable from the API container"
-	case errors.As(err, &dnsErr):
-		return "Kubernetes server name could not be resolved from the API container"
-	case errors.Is(err, context.DeadlineExceeded), errors.As(err, &netErr) && netErr.Timeout():
-		return "Kubernetes request timed out; check cluster connectivity"
-	default:
-		return "Unable to complete the Kubernetes request; check cluster connectivity and Kubernetes permissions"
-	}
-}
+func kubernetesErrorDetail(err error) string { return k8sops.DescribeError(err) }
 
 func listNamespaces(ctx context.Context, client kubernetes.Interface) ([]string, error) {
 	items := []string{}

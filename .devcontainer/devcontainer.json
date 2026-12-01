@@ -24,7 +24,8 @@
     5173,
     8080,
     5432,
-    6379,
+    5672,
+    15672,
     8082
   ],
   "portsAttributes": {
@@ -40,8 +41,11 @@
     "5432": {
       "label": "PostgreSQL"
     },
-    "6379": {
-      "label": "Redis"
+    "5672": {
+      "label": "RabbitMQ (AMQP)"
+    },
+    "15672": {
+      "label": "RabbitMQ (management)"
     },
     "8082": {
       "label": "Envoy Gateway (HTTP)"

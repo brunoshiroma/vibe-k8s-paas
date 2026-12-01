@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"log"
 	"net/http"
 	"os"
@@ -10,6 +11,8 @@ import (
 	"time"
 
 	"github.com/vibe-k8s-paas/backend/internal/adapters/postgres"
+	"github.com/vibe-k8s-paas/backend/internal/adapters/rabbitmq"
+	"github.com/vibe-k8s-paas/backend/internal/k8sops"
 )
 
 func main() {
@@ -24,12 +27,16 @@ func main() {
 	if control.statusEvery, err = statusIntervalFromEnv(); err != nil {
 		log.Fatal(err)
 	}
-	if control.gateway, err = gatewayFromEnv(); err != nil {
+	if control.gateway, err = k8sops.GatewayFromEnv(); err != nil {
 		log.Fatal(err)
 	}
 	dsn := os.Getenv("DATABASE_URL")
 	if dsn == "" {
 		log.Fatal("DATABASE_URL is required")
+	}
+	queueURL := os.Getenv("RABBITMQ_URL")
+	if queueURL == "" {
+		log.Fatal("RABBITMQ_URL is required")
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -39,6 +46,12 @@ func main() {
 	}
 	defer store.Close()
 	control.store = store
+	queue, err := openQueue(queueURL, env("RABBITMQ_QUEUE", "vibe.jobs"))
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer queue.Close()
+	control.queue = queue
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", healthHandler)
 	mux.Handle("/api/v1/", control.routes())
@@ -51,6 +64,22 @@ func main() {
 	}
 	log.Printf("api listening on %s", server.Addr)
 	log.Fatal(server.ListenAndServe())
+}
+
+// openQueue retries briefly so that the API can start next to a broker that is
+// still booting. Compose also gates startup on the broker healthcheck.
+func openQueue(url, name string) (*rabbitmq.Queue, error) {
+	var err error
+	for attempt := 1; attempt <= 10; attempt++ {
+		var queue *rabbitmq.Queue
+		queue, err = rabbitmq.Open(url, name)
+		if err == nil {
+			return queue, nil
+		}
+		log.Printf("rabbitmq not ready (attempt %d/10): %v", attempt, err)
+		time.Sleep(2 * time.Second)
+	}
+	return nil, fmt.Errorf("could not connect to RabbitMQ: %w", err)
 }
 
 func withHeaders(next http.Handler) http.Handler {

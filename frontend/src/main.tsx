@@ -1,4 +1,4 @@
-import React, { FormEvent, useEffect, useState } from 'react'
+import React, { FormEvent, useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import './styles.css'
 
@@ -22,6 +22,14 @@ type ClusterStatus = {
 }
 type ResourceKind = 'services' | 'deployments' | 'pods'
 type Result<T> = { loading: boolean; data: T; error: string }
+type Job = {
+  id: string
+  clusterId: string
+  type: string
+  status: 'queued' | 'running' | 'succeeded' | 'failed'
+  error?: string
+  createdAt: string
+}
 type Route = {
   name: string
   namespace: string
@@ -61,6 +69,46 @@ async function getItems<T>(path: string, token: string, signal: AbortSignal): Pr
   const body: { items: T[] } = await response.json()
   if (!Array.isArray(body.items)) throw new Error('Resposta inválida da API')
   return body.items
+}
+
+const jobPollMilliseconds = 1500
+const jobTimeoutMilliseconds = 120_000
+
+function delay(milliseconds: number, signal: AbortSignal): Promise<void> {
+  return new Promise((resolve, reject) => {
+    const timer = window.setTimeout(() => {
+      signal.removeEventListener('abort', abort)
+      resolve()
+    }, milliseconds)
+    function abort() {
+      window.clearTimeout(timer)
+      reject(new DOMException('Aborted', 'AbortError'))
+    }
+    if (signal.aborted) {
+      abort()
+      return
+    }
+    signal.addEventListener('abort', abort, { once: true })
+  })
+}
+
+// followJob polls the persisted job until the worker records a terminal state.
+async function followJob(id: string, token: string, signal: AbortSignal): Promise<Job> {
+  const deadline = Date.now() + jobTimeoutMilliseconds
+  for (;;) {
+    const response = await fetch(`/api/v1/jobs/${encodeURIComponent(id)}`, {
+      headers: { Authorization: `Bearer ${token}` },
+      signal,
+      cache: 'no-store',
+    })
+    if (!response.ok) throw new Error(await errorMessage(response))
+    const job: Job = await response.json()
+    if (job.status === 'succeeded' || job.status === 'failed') return job
+    if (Date.now() >= deadline) {
+      throw new Error('O job ainda está em processamento. Consulte o estado em instantes.')
+    }
+    await delay(jobPollMilliseconds, signal)
+  }
 }
 
 async function errorMessage(response: Response): Promise<string> {
@@ -129,6 +177,9 @@ function CreateDeployment({ cluster, token, onCreated }: { cluster: string; toke
   const [pending, setPending] = useState(false)
   const [message, setMessage] = useState('')
   const [error, setError] = useState('')
+  const controllerRef = useRef<AbortController | null>(null)
+
+  useEffect(() => () => controllerRef.current?.abort(), [])
 
   async function submit(event: FormEvent) {
     event.preventDefault()
@@ -136,19 +187,27 @@ function CreateDeployment({ cluster, token, onCreated }: { cluster: string; toke
     setPending(true)
     setError('')
     setMessage('')
+    const controller = new AbortController()
+    controllerRef.current = controller
     try {
       const response = await fetch(`/api/v1/clusters/${encodeURIComponent(cluster)}/deployments`, {
         method: 'POST',
         headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
         body: JSON.stringify({ name, namespace, image, replicas: Number(replicas), port: Number(port) }),
+        signal: controller.signal,
       })
       if (!response.ok) throw new Error(await errorMessage(response))
+      const job: Job = await response.json()
+      setMessage(`Deployment ${name} enfileirado. Aguardando o worker...`)
+      const finished = await followJob(job.id, token, controller.signal)
+      if (finished.status !== 'succeeded') throw new Error(finished.error || 'O worker não conseguiu criar o deployment.')
       setMessage(`Deployment ${name} criado em ${namespace}.`)
       onCreated()
     } catch (error) {
+      if (error instanceof DOMException && error.name === 'AbortError') return
       setError(error instanceof Error ? error.message : 'Não foi possível criar o deployment.')
     } finally {
-      setPending(false)
+      if (!controller.signal.aborted) setPending(false)
     }
   }
 
@@ -180,6 +239,9 @@ function RoutesPanel({ cluster, token, namespace, refresh }: { cluster: string; 
     const [pending, setPending] = useState(false)
     const [message, setMessage] = useState('')
     const [error, setError] = useState('')
+    const controllerRef = useRef<AbortController | null>(null)
+
+    useEffect(() => () => controllerRef.current?.abort(), [])
 
     useEffect(() => {
       const controller = new AbortController()
@@ -219,6 +281,8 @@ function RoutesPanel({ cluster, token, namespace, refresh }: { cluster: string; 
       setPending(true)
       setError('')
       setMessage('')
+      const controller = new AbortController()
+      controllerRef.current = controller
       const base = `/api/v1/clusters/${encodeURIComponent(cluster)}`
       const path = editing ? `${base}/namespaces/${encodeURIComponent(routeNamespace)}/routes/${encodeURIComponent(name)}` : `${base}/routes`
       try {
@@ -226,15 +290,24 @@ function RoutesPanel({ cluster, token, namespace, refresh }: { cluster: string; 
           method: editing ? 'PUT' : 'POST',
           headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
           body: JSON.stringify({ name, namespace: routeNamespace, hostname, deployment, servicePort: Number(servicePort), targetPort: Number(targetPort) }),
+          signal: controller.signal,
         })
         if (!response.ok) throw new Error(await errorMessage(response))
-        setMessage('Configuração enviada. A rota ainda precisa ser aceita pelo Gateway.')
+        const job: Job = await response.json()
+        setMessage('Rota enfileirada. Aguardando o worker...')
+        const finished = await followJob(job.id, token, controller.signal)
+        if (finished.status !== 'succeeded') throw new Error(finished.error || 'O worker não conseguiu salvar a rota.')
+        setMessage('Rota aplicada ao Gateway. A aceitação pelo controlador ainda pode levar alguns instantes.')
         reset()
-        setReload(value => value + 1)
       } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
         setError(error instanceof Error ? error.message : 'Não foi possível salvar a rota.')
-        setReload(value => value + 1)
-      } finally { setPending(false) }
+      } finally {
+        if (!controller.signal.aborted) {
+          setReload(value => value + 1)
+          setPending(false)
+        }
+      }
     }
 
     async function remove(route: Route) {
@@ -242,18 +315,27 @@ function RoutesPanel({ cluster, token, namespace, refresh }: { cluster: string; 
       setPending(true)
       setError('')
       setMessage('')
+      const controller = new AbortController()
+      controllerRef.current = controller
       try {
         const response = await fetch(`/api/v1/clusters/${encodeURIComponent(cluster)}/namespaces/${encodeURIComponent(route.namespace)}/routes/${encodeURIComponent(route.name)}`, {
-          method: 'DELETE', headers: { Authorization: `Bearer ${token}` },
+          method: 'DELETE', headers: { Authorization: `Bearer ${token}` }, signal: controller.signal,
         })
         if (!response.ok) throw new Error(await errorMessage(response))
+        const job: Job = await response.json()
+        setMessage('Exclusão enfileirada. Aguardando o worker...')
+        const finished = await followJob(job.id, token, controller.signal)
+        if (finished.status !== 'succeeded') throw new Error(finished.error || 'O worker não conseguiu excluir a rota.')
         setMessage('Rota excluída. Gateway e Service foram preservados.')
         if (editing && name === route.name && routeNamespace === route.namespace) reset()
       } catch (error) {
+        if (error instanceof DOMException && error.name === 'AbortError') return
         setError(error instanceof Error ? error.message : 'Não foi possível excluir a rota.')
       } finally {
-        setReload(value => value + 1)
-        setPending(false)
+        if (!controller.signal.aborted) {
+          setReload(value => value + 1)
+          setPending(false)
+        }
       }
     }
 
