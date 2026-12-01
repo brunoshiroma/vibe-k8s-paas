@@ -14,8 +14,11 @@ import (
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/vibe-k8s-paas/backend/internal/adapters/postgres"
+	"github.com/vibe-k8s-paas/backend/internal/domain"
+	"github.com/vibe-k8s-paas/backend/internal/jobs"
 	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -30,12 +33,28 @@ import (
 const adminToken = "0123456789abcdef0123456789abcdef"
 
 type memoryRegistry struct {
-	users    map[string][]byte
-	clusters map[string][]byte
-	roles    map[string]string
-	audits   []string
-	auditErr error
+	users     map[string][]byte
+	clusters  map[string][]byte
+	roles     map[string]string
+	jobs      map[string]domain.Job
+	audits    []string
+	jobErr    error
+	finishErr error
 }
+
+type fakeQueue struct {
+	published  []domain.Job
+	publishErr error
+}
+
+func (q *fakeQueue) Publish(_ context.Context, job domain.Job) error {
+	if q.publishErr != nil {
+		return q.publishErr
+	}
+	q.published = append(q.published, job)
+	return nil
+}
+func (q *fakeQueue) Close() error { return nil }
 
 func TestKubernetesErrorDetail(t *testing.T) {
 	tests := []struct {
@@ -53,10 +72,13 @@ func TestKubernetesErrorDetail(t *testing.T) {
 			t.Errorf("detail %q, want %q without sensitive data", detail, test.want)
 		}
 	}
+	if detail := kubernetesErrorDetail(errors.New("sensitive upstream message")); strings.Contains(detail, "sensitive") {
+		t.Errorf("default detail leaks upstream text: %q", detail)
+	}
 }
 
 func newMemoryRegistry() *memoryRegistry {
-	return &memoryRegistry{users: map[string][]byte{}, clusters: map[string][]byte{}, roles: map[string]string{}}
+	return &memoryRegistry{users: map[string][]byte{}, clusters: map[string][]byte{}, roles: map[string]string{}, jobs: map[string]domain.Job{}}
 }
 func (s *memoryRegistry) UserByToken(_ context.Context, hash []byte) (string, error) {
 	for id, value := range s.users {
@@ -120,19 +142,54 @@ func (s *memoryRegistry) Revoke(_ context.Context, cluster, user, _, _ string) e
 	delete(s.roles, user+":"+cluster)
 	return nil
 }
-func (s *memoryRegistry) AuditDeploymentCreate(_ context.Context, actor, cluster, namespace, name, correlation string) error {
-	if s.auditErr != nil {
-		return s.auditErr
+func (s *memoryRegistry) CreateJob(_ context.Context, job domain.Job) error {
+	if s.jobErr != nil {
+		return s.jobErr
 	}
-	s.audits = append(s.audits, actor+":"+cluster+":"+namespace+"/"+name+":"+correlation)
+	if _, exists := s.jobs[job.ID]; exists {
+		return postgres.ErrConflict
+	}
+	s.jobs[job.ID] = job
+	s.audits = append(s.audits, job.Actor+":"+job.ClusterID+":job.create:"+job.Type+":"+job.ID)
 	return nil
 }
-func (s *memoryRegistry) AuditRouteMutation(_ context.Context, actor, cluster, action, namespace, name, correlation string) error {
-	if s.auditErr != nil {
-		return s.auditErr
+func (s *memoryRegistry) Job(_ context.Context, id string) (domain.Job, error) {
+	job, ok := s.jobs[id]
+	if !ok {
+		return domain.Job{}, postgres.ErrNotFound
 	}
-	s.audits = append(s.audits, actor+":"+cluster+":"+action+":"+namespace+"/"+name+":"+correlation)
+	return job, nil
+}
+func (s *memoryRegistry) FinishJob(_ context.Context, id, status string, result json.RawMessage, message string) error {
+	if s.finishErr != nil {
+		return s.finishErr
+	}
+	job, ok := s.jobs[id]
+	if !ok {
+		return postgres.ErrNotFound
+	}
+	if job.Status == domain.JobSucceeded || job.Status == domain.JobFailed {
+		return nil
+	}
+	job.Status = status
+	job.Result = result
+	job.Error = message
+	now := time.Now().UTC()
+	job.FinishedAt = &now
+	s.jobs[id] = job
+	s.audits = append(s.audits, job.Actor+":"+job.ClusterID+":job."+status+":"+job.Type)
 	return nil
+}
+
+func newTestAPI(t *testing.T, store *memoryRegistry) (*controlAPI, *fakeQueue) {
+	t.Helper()
+	api, err := newControlAPI(store, adminToken, bytes.Repeat([]byte{1}, 32))
+	if err != nil {
+		t.Fatal(err)
+	}
+	queue := &fakeQueue{}
+	api.queue = queue
+	return api, queue
 }
 
 func request(t *testing.T, handler http.Handler, method, path, token, body string) *httptest.ResponseRecorder {
@@ -146,14 +203,10 @@ func request(t *testing.T, handler http.Handler, method, path, token, body strin
 	return w
 }
 
-func TestCreateDeployment(t *testing.T) {
+func TestCreateDeploymentEnqueuesJob(t *testing.T) {
 	store := newMemoryRegistry()
-	api, err := newControlAPI(store, adminToken, bytes.Repeat([]byte{1}, 32))
-	if err != nil {
-		t.Fatal(err)
-	}
-	client := fake.NewSimpleClientset()
-	api.client = func([]byte) (kubernetes.Interface, error) { return client, nil }
+	api, queue := newTestAPI(t, store)
+	api.client = func([]byte) (kubernetes.Interface, error) { return fake.NewSimpleClientset(), nil }
 	handler := withHeaders(api.routes())
 	w := request(t, handler, "POST", "/api/v1/clusters", adminToken, `{"name":"cluster","kubeconfig":"config"}`)
 	var cluster postgres.Cluster
@@ -168,7 +221,7 @@ func TestCreateDeployment(t *testing.T) {
 	if w := request(t, handler, "POST", path, userToken, `{}`); w.Code != http.StatusForbidden {
 		t.Fatalf("reader: %d %s", w.Code, w.Body)
 	}
-	if len(client.Actions()) != 0 || len(store.audits) != 0 {
+	if len(queue.published) != 0 || len(store.jobs) != 0 {
 		t.Fatal("reader attempted creation")
 	}
 	store.roles["user:"+cluster.ID] = "write"
@@ -180,41 +233,72 @@ func TestCreateDeployment(t *testing.T) {
 			t.Errorf("invalid %s: %d %s", body, w.Code, w.Body)
 		}
 	}
-	store.auditErr = errors.New("audit unavailable")
-	if w := request(t, handler, "POST", path, userToken, `{}`); w.Code != http.StatusInternalServerError || len(client.Actions()) != 0 {
-		t.Fatalf("audit failure: %d %s, actions=%v", w.Code, w.Body, client.Actions())
+	store.jobErr = errors.New("registry unavailable")
+	if w := request(t, handler, "POST", path, userToken, `{}`); w.Code != http.StatusInternalServerError || len(queue.published) != 0 {
+		t.Fatalf("registry failure: %d %s, published=%v", w.Code, w.Body, queue.published)
 	}
-	store.auditErr = nil
+	store.jobErr = nil
+
 	w = request(t, handler, "POST", path, userToken, `{}`)
-	if w.Code != http.StatusCreated {
+	var job domain.Job
+	if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &job) != nil {
 		t.Fatalf("default create: %d %s", w.Code, w.Body)
 	}
-	deployment, err := client.AppsV1().Deployments("default").Get(context.Background(), "nginx", metav1.GetOptions{})
-	if err != nil {
+	if job.Status != domain.JobQueued || job.Type != jobs.TypeDeploymentCreate || job.ClusterID != cluster.ID {
+		t.Fatalf("job: %+v", job)
+	}
+	if location := w.Header().Get("Location"); location != "/api/v1/jobs/"+job.ID {
+		t.Fatalf("location: %q", location)
+	}
+	if len(queue.published) != 1 || queue.published[0].ID != job.ID {
+		t.Fatalf("queue: %+v", queue.published)
+	}
+	var defaults jobs.DeploymentSpec
+	if err := json.Unmarshal(queue.published[0].Payload, &defaults); err != nil {
 		t.Fatal(err)
 	}
-	if *deployment.Spec.Replicas != 1 || deployment.Spec.Template.Spec.Containers[0].Image != "nginx:stable" ||
-		deployment.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 80 ||
-		deployment.Spec.Selector.MatchLabels["app"] != deployment.Spec.Template.Labels["app"] || len(store.audits) != 1 {
-		t.Fatalf("unexpected defaults: %+v audits=%v", deployment.Spec, store.audits)
+	if defaults != (jobs.DeploymentSpec{Name: "nginx", Namespace: "default", Image: "nginx:stable", Replicas: 1, Port: 80}) {
+		t.Fatalf("defaults: %+v", defaults)
 	}
-	if w := request(t, handler, "POST", path, userToken, `{}`); w.Code != http.StatusConflict {
-		t.Fatalf("duplicate: %d %s", w.Code, w.Body)
-	}
-	store.roles["user:"+cluster.ID] = "admin"
+
 	w = request(t, handler, "POST", path, userToken, `{"name":"web","namespace":"team","image":"example/web:v1","replicas":0,"port":8080}`)
-	if w.Code != http.StatusCreated {
+	if w.Code != http.StatusAccepted || json.Unmarshal(w.Body.Bytes(), &job) != nil {
 		t.Fatalf("custom create: %d %s", w.Code, w.Body)
 	}
-	deployment, err = client.AppsV1().Deployments("team").Get(context.Background(), "web", metav1.GetOptions{})
-	if err != nil || *deployment.Spec.Replicas != 0 || deployment.Spec.Template.Spec.Containers[0].Image != "example/web:v1" || deployment.Spec.Template.Spec.Containers[0].Ports[0].ContainerPort != 8080 {
-		t.Fatalf("custom deployment: %+v, %v", deployment, err)
+	var custom jobs.DeploymentSpec
+	if err := json.Unmarshal(queue.published[1].Payload, &custom); err != nil {
+		t.Fatal(err)
 	}
-	client.PrependReactor("create", "deployments", func(clienttesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("sensitive upstream message")
-	})
-	if w := request(t, handler, "POST", path, adminToken, `{"name":"other"}`); w.Code != http.StatusBadGateway || strings.Contains(w.Body.String(), "sensitive upstream message") {
-		t.Fatalf("upstream failure: %d %s", w.Code, w.Body)
+	if custom != (jobs.DeploymentSpec{Name: "web", Namespace: "team", Image: "example/web:v1", Replicas: 0, Port: 8080}) {
+		t.Fatalf("custom spec: %+v", custom)
+	}
+
+	queue.publishErr = errors.New("amqp down")
+	if w := request(t, handler, "POST", path, adminToken, `{"name":"other"}`); w.Code != http.StatusServiceUnavailable {
+		t.Fatalf("publish failure: %d %s", w.Code, w.Body)
+	}
+	failed := 0
+	for _, stored := range store.jobs {
+		if stored.Status == domain.JobFailed {
+			failed++
+		}
+	}
+	if failed != 1 {
+		t.Fatalf("failed jobs: %d", failed)
+	}
+
+	otherToken := "reader-token"
+	otherHash := sha256.Sum256([]byte(otherToken))
+	store.users["other"] = otherHash[:]
+	jobPath := "/api/v1/jobs/" + job.ID
+	if w := request(t, handler, "GET", jobPath, userToken, ""); w.Code != http.StatusOK {
+		t.Fatalf("job status: %d %s", w.Code, w.Body)
+	}
+	if w := request(t, handler, "GET", jobPath, otherToken, ""); w.Code != http.StatusNotFound {
+		t.Fatalf("job leaked: %d %s", w.Code, w.Body)
+	}
+	if w := request(t, handler, "GET", jobPath, "", ""); w.Code != http.StatusUnauthorized {
+		t.Fatalf("anonymous job: %d", w.Code)
 	}
 }
 

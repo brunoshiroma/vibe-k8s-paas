@@ -6,6 +6,7 @@ require k8s.io/client-go v0.30.14
 
 require (
 	github.com/lib/pq v1.10.9
+	github.com/rabbitmq/amqp091-go v1.10.0
 	k8s.io/api v0.30.14
 	k8s.io/apimachinery v0.30.14
 )

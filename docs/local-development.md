@@ -20,7 +20,7 @@ API: http://localhost:8080
 API health check: http://localhost:8080/healthz
 
 Kind exposes HTTP ingress on host port 8081 and HTTPS on 8443. `make kind-up` and `make envoy-up` create a cluster and install Envoy Gateway; they do not deploy the application to Kubernetes.
-When the API runs in Docker Compose, follow [Kind com Docker Compose](../README.md#kind-com-docker-compose) to attach it to the Kind network and use an internal kubeconfig; the host's `127.0.0.1` address is not reachable as localhost from the API container.
+When the API and worker run in Docker Compose, follow [Kind com Docker Compose](../README.md#kind-com-docker-compose) to attach both to the Kind network and use an internal kubeconfig; the host's `127.0.0.1` address is not reachable as localhost from the containers.
 
 ### Envoy Gateway with MetalLB (no port-forward)
 
@@ -42,7 +42,7 @@ curl -H 'Host: app.example.com' http://localhost:8082/
 
 The Dev Container forwards port 8082 to your machine (reload or reopen the container, or add the port in the Ports panel). In a browser, map the hostname to `127.0.0.1` in your hosts file and open `http://app.example.com:8082/`. Re-run `make gateway-proxy` if the Gateway IP changes.
 
-Publish apps from the portal (**Rotas HTTP**) or with `POST /api/v1/clusters/{cluster}/routes`: the API creates an `HTTPRoute` whose `parentRefs` point to `vibe-gateway` in `envoy-gateway-system`, plus a Service for the Deployment. Override the Gateway with the API variables `GATEWAY_NAMESPACE`, `GATEWAY_NAME` and `GATEWAY_CLASS`.
+Publish apps from the portal (**Rotas HTTP**) or with `POST /api/v1/clusters/{cluster}/routes`: the request returns `202` with a job, and the worker creates an `HTTPRoute` whose `parentRefs` point to `vibe-gateway` in `envoy-gateway-system`, plus a Service for the Deployment. Poll `GET /api/v1/jobs/{id}` for the outcome. Override the Gateway with the API and worker variables `GATEWAY_NAMESPACE`, `GATEWAY_NAME` and `GATEWAY_CLASS`.
 
 Podman:
 

@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Vibe Kubernetes PaaS API
-  version: 0.2.0
+  version: 0.3.0
 servers:
   - url: /api/v1
 security:
@@ -212,8 +212,8 @@ paths:
         '403': { description: Cluster access denied }
         '502': { description: Kubernetes request failed }
     post:
-      summary: Create a deployment synchronously (write or admin role)
-      description: Creates a Deployment only, not a Service. The namespace must already exist. A timeout may leave the outcome unknown; check the deployment list before retrying.
+      summary: Enqueue a deployment creation (write or admin role)
+      description: Validates the request, persists a job and publishes it to RabbitMQ. The worker creates the Deployment asynchronously. Poll the Location header or the returned job id to observe the outcome. Only a Deployment is created, not a Service.
       requestBody:
         required: true
         content:
@@ -228,17 +228,18 @@ paths:
                 replicas: { type: integer, format: int32, minimum: 0, default: 1 }
                 port: { type: integer, minimum: 1, maximum: 65535, default: 80, description: Container port }
       responses:
-        '201':
-          description: Deployment created, not necessarily ready
+        '202':
+          description: Job queued; the worker will apply the change
+          headers:
+            Location: { schema: { type: string }, description: URL of the job resource }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Resource' }
+              schema: { $ref: '#/components/schemas/Job' }
         '400': { description: Invalid deployment request }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Write access required }
-        '404': { description: Cluster or Kubernetes namespace not found }
-        '409': { description: Deployment already exists }
-        '502': { description: Kubernetes request failed; outcome may be unknown }
+        '404': { description: Cluster not found }
+        '503': { description: Job queue unavailable; the job was not enqueued }
   /clusters/{cluster}/pods:
     parameters: [ { $ref: '#/components/parameters/ClusterID' }, { $ref: '#/components/parameters/Namespace' } ]
     get:
@@ -267,60 +268,82 @@ paths:
         '403': { description: Cluster access denied }
         '502': { description: Kubernetes request failed }
     post:
-      summary: Create an HTTP route on the shared Gateway and provision its Service (write or admin role)
-      description: The HTTPRoute attaches, through a cross-namespace parentRef, to the shared Gateway configured by GATEWAY_NAMESPACE, GATEWAY_NAME and GATEWAY_CLASS (defaults envoy-gateway-system, vibe-gateway, eg). The Gateway and its GatewayClass are created when missing; an existing Gateway is accepted only if its HTTP listener on port 80 has no hostname and allows routes from all namespaces. Requires Gateway API CRDs, an installed Envoy Gateway controller and Kubernetes RBAC for GatewayClasses, Gateways, HTTPRoutes, Deployments and Services. The namespace and Deployment must exist. Hostnames must be unique across the Gateway. The request does not guarantee readiness or external accessibility. Failure may leave Services behind.
+      summary: Enqueue an HTTP route creation on the shared Gateway (write or admin role)
+      description: Validates the request, persists a job and publishes it to RabbitMQ. The worker creates the Service and HTTPRoute and attaches them, through a cross-namespace parentRef, to the shared Gateway configured by GATEWAY_NAMESPACE, GATEWAY_NAME and GATEWAY_CLASS (defaults envoy-gateway-system, vibe-gateway, eg). It requires Gateway API CRDs, an installed Envoy Gateway controller and Kubernetes RBAC for GatewayClasses, Gateways, HTTPRoutes, Deployments and Services. Poll the job to observe the outcome; Kubernetes controller readiness remains asynchronous. Failure may leave Services behind.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/RouteInput' }
       responses:
-        '201':
-          description: Route created; readiness is asynchronous
+        '202':
+          description: Job queued; the worker will apply the change
+          headers:
+            Location: { schema: { type: string }, description: URL of the job resource }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Route' }
-        '400': { description: Invalid request or unsupported Deployment selector }
+              schema: { $ref: '#/components/schemas/Job' }
+        '400': { description: Invalid request }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Write access required }
-        '404': { description: Required Kubernetes resource not found }
-        '409': { description: Conflicting resource }
-        '502': { description: Kubernetes request failed; outcome may be unknown }
+        '404': { description: Cluster not found }
+        '503': { description: Job queue unavailable; the job was not enqueued }
   /clusters/{cluster}/namespaces/{namespace}/routes/{route}:
     parameters:
       - $ref: '#/components/parameters/ClusterID'
       - { name: namespace, in: path, required: true, schema: { type: string } }
       - { name: route, in: path, required: true, schema: { type: string } }
     put:
-      summary: Update a managed route and its backend (write or admin role)
-      description: Name and namespace must match the path. Changing the backend creates a new Service and preserves the previous one. Failure may leave provisioned resources behind.
+      summary: Enqueue an update of a managed route and its backend (write or admin role)
+      description: Name and namespace must match the path. The worker applies the change; changing the backend creates a new Service and preserves the previous one. Poll the returned job for the outcome.
       requestBody:
         required: true
         content:
           application/json:
             schema: { $ref: '#/components/schemas/RouteInput' }
       responses:
-        '200':
-          description: Route updated; readiness is asynchronous
+        '202':
+          description: Job queued; the worker will apply the change
+          headers:
+            Location: { schema: { type: string }, description: URL of the job resource }
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Route' }
+              schema: { $ref: '#/components/schemas/Job' }
         '400': { description: Invalid request }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Write access required }
-        '404': { description: Required resource not found }
-        '409': { description: Resource conflict or unmanaged route }
-        '502': { description: Kubernetes request failed; outcome may be unknown }
+        '404': { description: Cluster not found }
+        '503': { description: Job queue unavailable; the job was not enqueued }
     delete:
-      summary: Delete a managed HTTPRoute (write or admin role)
-      description: Preserves Services, Gateways and GatewayClass.
+      summary: Enqueue deletion of a managed HTTPRoute (write or admin role)
+      description: The worker deletes the HTTPRoute and preserves Services, Gateways and GatewayClass. Poll the returned job for the outcome.
       responses:
-        '204': { description: Route deleted }
+        '202':
+          description: Job queued; the worker will apply the change
+          headers:
+            Location: { schema: { type: string }, description: URL of the job resource }
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '400': { description: Invalid namespace or route name }
         '401': { $ref: '#/components/responses/Unauthorized' }
         '403': { description: Write access required }
-        '404': { description: Route not found }
-        '409': { description: Resource conflict or unmanaged route }
-        '502': { description: Kubernetes request failed; outcome may be unknown }
+        '404': { description: Cluster not found }
+        '503': { description: Job queue unavailable; the job was not enqueued }
+  /jobs/{job}:
+    parameters:
+      - { name: job, in: path, required: true, schema: { type: string } }
+    get:
+      summary: Read the state of an asynchronous job
+      description: Requires read access to the job's cluster (or the global administrator). A job in a cluster the caller cannot read is reported as not found.
+      responses:
+        '200':
+          description: Job state
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Job' }
+        '401': { $ref: '#/components/responses/Unauthorized' }
+        '404': { description: Job not found }
 components:
   securitySchemes:
     bearerAuth: { type: http, scheme: bearer }
@@ -381,6 +404,22 @@ components:
       properties:
         id: { type: string }
         name: { type: string }
+    Job:
+      type: object
+      required: [id, clusterId, type, status, createdAt]
+      properties:
+        id: { type: string }
+        clusterId: { type: string }
+        type: { type: string, enum: [deployment.create, route.create, route.update, route.delete] }
+        status: { type: string, enum: [queued, running, succeeded, failed] }
+        result:
+          type: object
+          additionalProperties: true
+          description: Sanitized result of the Kubernetes operation, when succeeded.
+        error: { type: string, description: Sanitized reason when failed }
+        createdAt: { type: string, format: date-time }
+        startedAt: { type: string, format: date-time }
+        finishedAt: { type: string, format: date-time }
     Resource:
       type: object
       required: [name, namespace, ready, replicas]
